@@ -541,11 +541,11 @@
     <div class="auth-container">
       <div class="auth-title">YL Note</div>
       <div class="auth-box">
-        <div class="auth-field"><label>用户名</label><input type="text" id="authUsername" autocomplete="username"></div>
-        <div class="auth-field"><label>密码</label><input type="password" id="authPassword" autocomplete="current-password"></div>
+        <div class="auth-field"><label>YL 账户邮箱</label><input type="email" id="authUsername" autocomplete="username" placeholder="与设置 / 账户中心同一个邮箱"></div>
+        <div class="auth-field"><label>密码</label><input type="password" id="authPassword" autocomplete="current-password" placeholder="YL 账户密码"></div>
         <div class="auth-btn-row">
           <button class="btn" onclick="handleLogin()">登录</button>
-          <button class="btn" onclick="handleRegister()">注册</button>
+          <button class="btn" onclick="handleRegister()">去注册</button>
         </div>
       </div>
     </div>
@@ -635,14 +635,14 @@
     }
 
     async function handleLogin() {
-      const username = document.getElementById('authUsername').value.trim();
+      const email = document.getElementById('authUsername').value.trim();
       const password = document.getElementById('authPassword').value.trim();
-      if (!username || !password) { showToast('请填写用户名和密码'); return; }
+      if (!email || !password) { showToast('请填写 YL 账户邮箱和密码'); return; }
       try {
         const res = await fetch(API_BASE + '/api/login', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password })
+          body: JSON.stringify({ email, password })
         });
         const data = await res.json();
         if (data.success) {
@@ -659,20 +659,10 @@
       } catch (e) { showToast('网络错误'); }
     }
 
-    async function handleRegister() {
-      const username = document.getElementById('authUsername').value.trim();
-      const password = document.getElementById('authPassword').value.trim();
-      if (!username || !password) { showToast('请填写用户名和密码'); return; }
-      try {
-        const res = await fetch(API_BASE + '/api/register', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ username, password })
-        });
-        const data = await res.json();
-        if (data.success) { showToast('注册成功，请登录'); }
-        else { showToast(data.message || '注册失败'); }
-      } catch (e) { showToast('网络错误'); }
+    function handleRegister() {
+      // 账号统一走 YL 账户中心（与设置里登录的是同一套账号）
+      window.open('https://acss.ylai.website', '_blank');
+      showToast('注册请到 YL 账户中心，注册后用同一个邮箱在这里登录');
     }
 
     function handleLogout() {
