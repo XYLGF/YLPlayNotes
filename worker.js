@@ -1,6 +1,6 @@
 // ============================================================
-// YL Note · 云笔记后端（账号与 YLACSS 打通版）
-// 账号密码校验全部交给 YL 账户中心，这里只按邮箱建立笔记身份
+// YL Note · 云笔记后端（账号与 YLACSS 打通 / 不动旧数据版）
+// 原则：只新增 acss_accounts 一张映射表，不删除、不改动 users / notes 里的任何老记录
 // ============================================================
 
 const ACSS_BASE = (env) => (env && env.ACSS_BASE) || 'https://acss.ylai.website';
@@ -26,7 +26,29 @@ const CORS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
-/** 让 YL 账户中心校验邮箱 + 密码 */
+let schemaReady = false;
+
+/**
+ * 只创建缺失的表 / 索引；不对已有表做 ALTER，更不删除任何数据。
+ * users、notes 原样保留，老账号与老笔记不受影响。
+ */
+async function ensureSchema(env) {
+  if (schemaReady) return;
+  try {
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS acss_accounts (
+      email TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      nickname TEXT,
+      token TEXT,
+      created_at INTEGER
+    )`).run();
+    await env.DB.prepare(
+      'CREATE INDEX IF NOT EXISTS idx_acss_accounts_token ON acss_accounts(token)'
+    ).run();
+  } catch (e) {}
+  schemaReady = true;
+}
+
 async function acssLogin(env, email, password) {
   try {
     const res = await fetch(ACSS_BASE(env) + '/api/login', {
@@ -40,7 +62,6 @@ async function acssLogin(env, email, password) {
   }
 }
 
-/** 取账户中心里的昵称 / 头像（只用于显示，失败不影响登录） */
 async function acssProfile(env, email) {
   try {
     const res = await fetch(ACSS_BASE(env) + '/api/get-profile?email=' + encodeURIComponent(email));
@@ -50,32 +71,43 @@ async function acssProfile(env, email) {
   return null;
 }
 
-/** 用笔记库里的 token 找用户 */
+/** token → 账号映射（不碰 users 表） */
 async function authUser(env, token) {
   if (!token) return null;
-  const user = await env.DB.prepare(
-    'SELECT id, email, nickname FROM users WHERE token = ?'
+  return await env.DB.prepare(
+    'SELECT email, user_id, nickname FROM acss_accounts WHERE token = ?'
   ).bind(token).first();
-  return user || null;
 }
 
-/** 按邮箱找用户，没有就建一个（笔记侧身份，不存密码） */
-async function ensureUser(env, email, nickname) {
-  let user = await env.DB.prepare('SELECT id, email, nickname FROM users WHERE email = ?')
+/**
+ * 为某个邮箱找一个笔记 user_id：
+ * 先看映射表；没有映射就试着认领一条还没有主人的旧 users 记录（只读，不改它）；
+ * 都找不到就分配一个新的、不和任何旧 id 冲突的编号。
+ */
+async function userIdFor(env, email, nickname) {
+  const linked = await env.DB.prepare('SELECT user_id FROM acss_accounts WHERE email = ?')
     .bind(email).first();
-  if (!user) {
-    const now = Date.now();
-    await env.DB.prepare(
-      'INSERT INTO users (email, nickname, created_at) VALUES (?, ?, ?)'
-    ).bind(email, nickname || email, now).run();
-    user = await env.DB.prepare('SELECT id, email, nickname FROM users WHERE email = ?')
-      .bind(email).first();
-  } else if (nickname && nickname !== user.nickname) {
-    await env.DB.prepare('UPDATE users SET nickname = ? WHERE id = ?')
-      .bind(nickname, user.id).run();
-    user.nickname = nickname;
-  }
-  return user;
+  if (linked) return linked.user_id;
+
+  // 尝试认领旧账号：老 users 表是 username 字段，可能不存在，查不到就跳过
+  try {
+    const legacy = await env.DB.prepare(
+      `SELECT id FROM users
+       WHERE username IN (?, ?, ?)
+         AND id NOT IN (SELECT user_id FROM acss_accounts)
+       LIMIT 1`
+    ).bind(email, email.split('@')[0], nickname || '').first();
+    if (legacy) return legacy.id;
+  } catch (e) {}
+
+  // 新编号：取 users 和映射表里的最大 id + 1，避免撞到任何老 id
+  let maxOld = 0;
+  try {
+    const row = await env.DB.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM users').first();
+    maxOld = row ? row.m : 0;
+  } catch (e) {}
+  const row2 = await env.DB.prepare('SELECT COALESCE(MAX(user_id), 0) AS m FROM acss_accounts').first();
+  return Math.max(maxOld, row2 ? row2.m : 0) + 1;
 }
 
 export default {
@@ -86,7 +118,6 @@ export default {
 
     if (method === 'OPTIONS') return new Response(null, { headers: CORS });
 
-    // 非 /api/ 一律返回静态页面
     if (!path.startsWith('/api/')) {
       if (path === '/') return env.ASSETS.fetch(request);
       if (path.includes('.')) return env.ASSETS.fetch(request);
@@ -96,7 +127,9 @@ export default {
     }
 
     try {
-      // 登录：走账户中心校验，笔记这边只发自己的 token
+      await ensureSchema(env);
+
+      // 登录：账户中心校验密码，笔记只发自己的 token
       if (path === '/api/login' && method === 'POST') {
         const { email, password } = await request.json();
         if (!email || !password) return json({ success: false, message: '邮箱和密码不能为空' }, 400, CORS);
@@ -106,19 +139,24 @@ export default {
 
         const profile = await acssProfile(env, email);
         const nickname = (profile && profile.nickname) || email.split('@')[0];
-        const user = await ensureUser(env, email, nickname);
-
+        const userId = await userIdFor(env, email, nickname);
         const token = generateToken();
-        await env.DB.prepare('UPDATE users SET token = ? WHERE id = ?').bind(token, user.id).run();
+        const now = Date.now();
+
+        await env.DB.prepare(
+          `INSERT INTO acss_accounts (email, user_id, nickname, token, created_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(email) DO UPDATE SET user_id = excluded.user_id,
+             nickname = excluded.nickname, token = excluded.token`
+        ).bind(email, userId, nickname, token, now).run();
 
         return json({
           success: true,
           token,
-          user: { id: user.id, username: nickname, nickname, email },
+          user: { id: userId, username: nickname, nickname, email },
         }, 200, CORS);
       }
 
-      // 老的注册接口关掉：账号统一在账户中心注册
       if (path === '/api/register') {
         return json({
           success: false,
@@ -126,67 +164,68 @@ export default {
         }, 400, CORS);
       }
 
-      // 校验 token，顺手刷新昵称（设置里改了名，这里显示也会跟着变，但账号不变）
+      // 校验登录态，顺手同步昵称（只改映射表的显示名）
       if (path === '/api/verify' && method === 'POST') {
         const { token } = await request.json();
-        const user = await authUser(env, token);
-        if (!user) return json({ success: false, message: '登录失效' }, 401, CORS);
+        const acc = await authUser(env, token);
+        if (!acc) return json({ success: false, message: '登录失效' }, 401, CORS);
 
-        const profile = await acssProfile(env, user.email);
-        if (profile && profile.nickname && profile.nickname !== user.nickname) {
-          await env.DB.prepare('UPDATE users SET nickname = ? WHERE id = ?')
-            .bind(profile.nickname, user.id).run();
-          user.nickname = profile.nickname;
+        const profile = await acssProfile(env, acc.email);
+        let nickname = acc.nickname;
+        if (profile && profile.nickname && profile.nickname !== nickname) {
+          nickname = profile.nickname;
+          await env.DB.prepare('UPDATE acss_accounts SET nickname = ? WHERE email = ?')
+            .bind(nickname, acc.email).run();
         }
         return json({
           success: true,
-          user: { id: user.id, username: user.nickname, nickname: user.nickname, email: user.email },
+          user: { id: acc.user_id, username: nickname, nickname, email: acc.email },
         }, 200, CORS);
       }
 
       // 笔记列表
       if (path === '/api/notes' && method === 'POST') {
         const { token } = await request.json();
-        const user = await authUser(env, token);
-        if (!user) return json({ success: false, message: '登录失效' }, 401, CORS);
+        const acc = await authUser(env, token);
+        if (!acc) return json({ success: false, message: '登录失效' }, 401, CORS);
 
         const { results } = await env.DB.prepare(
           'SELECT * FROM notes WHERE user_id = ? ORDER BY updated_at DESC'
-        ).bind(user.id).all();
+        ).bind(acc.user_id).all();
         return json({ success: true, notes: results }, 200, CORS);
       }
 
-      // 保存（新建 / 更新）
+      // 保存
       if (path === '/api/notes/save' && method === 'POST') {
         const { token, id, title, content } = await request.json();
-        const user = await authUser(env, token);
-        if (!user) return json({ success: false, message: '登录失效' }, 401, CORS);
+        const acc = await authUser(env, token);
+        if (!acc) return json({ success: false, message: '登录失效' }, 401, CORS);
 
         const now = Date.now();
         if (id) {
           const exist = await env.DB.prepare('SELECT id FROM notes WHERE id = ? AND user_id = ?')
-            .bind(id, user.id).first();
+            .bind(id, acc.user_id).first();
           if (!exist) return json({ success: false, message: '笔记不存在' }, 404, CORS);
           await env.DB.prepare(
             'UPDATE notes SET title = ?, content = ?, updated_at = ? WHERE id = ? AND user_id = ?'
-          ).bind(title || '', content || '', now, id, user.id).run();
+          ).bind(title || '', content || '', now, id, acc.user_id).run();
           return json({ success: true, id }, 200, CORS);
         }
         const result = await env.DB.prepare(
           'INSERT INTO notes (user_id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)'
-        ).bind(user.id, title || '', content || '', now, now).run();
+        ).bind(acc.user_id, title || '', content || '', now, now).run();
         return json({ success: true, id: result.meta.last_row_id }, 200, CORS);
       }
 
       // 删除
       if (path === '/api/notes/delete' && method === 'POST') {
         const { token, id } = await request.json();
-        const user = await authUser(env, token);
-        if (!user) return json({ success: false, message: '登录失效' }, 401, CORS);
+        const acc = await authUser(env, token);
+        if (!acc) return json({ success: false, message: '登录失效' }, 401, CORS);
         if (!id) return json({ success: false, message: '参数缺失' }, 400, CORS);
 
         await env.DB.prepare('DELETE FROM notes WHERE id = ? AND user_id = ?')
-          .bind(id, user.id).run();
+          .bind(id, acc.user_id).run();
         return json({ success: true }, 200, CORS);
       }
 
