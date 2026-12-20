@@ -11,6 +11,9 @@ binding = "DB"
 database_name = "yl_note_db"
 database_id = "88a7cbab-33ae-48bd-86e8-118d7b0e5177"
 
+[vars]
+ACSS_BASE = "https://acss.ylai.website"
+
 routes = [
   { pattern = "note.xylplay.top", custom_domain = true }
 ]
